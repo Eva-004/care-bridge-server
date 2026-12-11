@@ -14,7 +14,7 @@ The backend of **CareBridge**, a two-way donation platform where users can reque
 - Multer
 - GridFS
 - Axios
-- Stripe / SSLCommerz (if configured)
+- SSLCommerz 
 
 ## ✨ Core Features
 

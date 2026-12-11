@@ -9,32 +9,55 @@ export default function donationRoutes(db: any) {
     const helpCategories = db.collection("helpCategories");
     const donations = db.collection("donations");
     const payments = db.collection("payments");
+    const helpRequests = db.collection('helpRequests');
 
     const sslBaseUrl = process.env.SSL_BASE_URL;
 
     router.post("/donations", async (req: any, res: any) => {
         try {
-            const { name, category, purpose, amount, email, phone } = req.body;
+            const { name, category, purpose, amount, email, phone, helpSeekerId } = req.body;
             const donationAmount = Number(amount);
 
-            if (!name || !category || !amount || !email || !phone) {
+            if (!name || !amount || !email || !phone) {
                 return res.status(400).json({ message: "All required fields are needed" });
+            }
+
+            if (!category && !helpSeekerId) {
+                return res.status(400).json({ message: "Donation category is required" });
             }
 
             if (!Number.isFinite(donationAmount) || donationAmount < 10 || donationAmount > 500000) {
                 return res.status(400).json({ message: "Invalid donation amount" });
             }
 
-            if (!ObjectId.isValid(category)) {
-                return res.status(400).json({ message: "Invalid category ID" });
+            if (category) {
+                if (!ObjectId.isValid(category)) {
+                    return res.status(400).json({ message: "Invalid category ID" });
+                }
+
+                const categoryInfo = await helpCategories.findOne({
+                    _id: new ObjectId(category),
+                });
+
+                if (!categoryInfo) {
+                    return res.status(404).json({ message: "Category not found" });
+                }
             }
 
-            const categoryInfo = await helpCategories.findOne({
-                _id: new ObjectId(category),
-            });
+            let helpSeeker = null;
 
-            if (!categoryInfo) {
-                return res.status(404).json({ message: "Category not found" });
+            if (helpSeekerId) {
+                if (!ObjectId.isValid(helpSeekerId)) {
+                    return res.status(400).json({ message: "Invalid help seeker ID" });
+                }
+
+                helpSeeker = await helpRequests.findOne({
+                    _id: new ObjectId(helpSeekerId),
+                });
+
+                if (!helpSeeker) {
+                    return res.status(404).json({ message: "Help seeker not found" });
+                }
             }
 
             const storeId = process.env.SSLCOMMERZ_STORE_ID;
@@ -50,11 +73,13 @@ export default function donationRoutes(db: any) {
 
             const donation = await donations.insertOne({
                 name,
-                category,
+                category: category || null,
                 purpose: purpose || "",
                 amount: donationAmount,
                 email,
                 phone,
+                helpSeekerId: helpSeeker?._id.toString() || null,
+                helpSeekerName: helpSeeker?.name || null,
                 createdAt: now,
             });
 
