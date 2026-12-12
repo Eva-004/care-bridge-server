@@ -9,12 +9,83 @@ export default function donationRoutes(db: any) {
     const helpCategories = db.collection("helpCategories");
     const donations = db.collection("donations");
     const payments = db.collection("payments");
-    const helpRequests = db.collection('helpRequests');
+    const helpRequests = db.collection("helpRequests");
+    const pendingTransactions = db.collection("pendingTransactions");
 
     const sslBaseUrl = process.env.SSL_BASE_URL;
 
+    const indexesReady = Promise.all([
+        pendingTransactions.createIndex({ tranId: 1 }, { unique: true }),
+        donations.createIndex({ tranId: 1 }, { unique: true, sparse: true }),
+        payments.createIndex({ tranId: 1 }, { unique: true, sparse: true }),
+    ]);
+
+    
+    const saveSuccessfulPayment = async (pending: any, data: any, valId: string) => {
+        const now = new Date();
+
+        let donation = await donations.findOne({ tranId: pending.tranId });
+
+        if (!donation) {
+            try {
+                const result = await donations.insertOne({
+                    name: pending.name,
+                    category: pending.category,
+                    purpose: pending.purpose,
+                    amount: pending.amount,
+                    email: pending.email,
+                    phone: pending.phone,
+                    helpSeekerId: pending.helpSeekerId,
+                    helpSeekerName: pending.helpSeekerName,
+                    tranId: pending.tranId,
+                    createdAt: pending.createdAt,
+                });
+
+                donation = {
+                    _id: result.insertedId,
+                    tranId: pending.tranId,
+                };
+            } catch (error: any) {
+                if (error.code !== 11000) throw error;
+
+                donation = await donations.findOne({ tranId: pending.tranId });
+
+                if (!donation) throw error;
+            }
+        }
+
+        await payments.updateOne(
+            { tranId: pending.tranId },
+            {
+                $set: {
+                    donationId: donation._id,
+                    tranId: pending.tranId,
+                    amount: pending.amount,
+                    currency: "BDT",
+                    status: "SUCCESS",
+                    paymentMethod: data.card_type || null,
+                    valId,
+                    bankTranId: data.bank_tran_id || null,
+                    updatedAt: now,
+                },
+                $setOnInsert: {
+                    createdAt: pending.createdAt,
+                },
+            },
+            { upsert: true }
+        );
+
+        await pendingTransactions.deleteOne({ tranId: pending.tranId });
+
+        return donation;
+    };
+
     router.post("/donations", async (req: any, res: any) => {
+        let tranId: string | null = null;
+
         try {
+            await indexesReady;
+
             const { name, category, purpose, amount, email, phone, helpSeekerId } = req.body;
             const donationAmount = Number(amount);
 
@@ -68,10 +139,12 @@ export default function donationRoutes(db: any) {
                 return res.status(500).json({ message: "Payment configuration is missing" });
             }
 
-            const tranId = `CB-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+            tranId = `CB-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
             const now = new Date();
 
-            const donation = await donations.insertOne({
+            
+            const pending = await pendingTransactions.insertOne({
+                tranId,
                 name,
                 category: category || null,
                 purpose: purpose || "",
@@ -81,19 +154,6 @@ export default function donationRoutes(db: any) {
                 helpSeekerId: helpSeeker?._id.toString() || null,
                 helpSeekerName: helpSeeker?.name || null,
                 createdAt: now,
-            });
-
-            await payments.insertOne({
-                donationId: donation.insertedId,
-                tranId,
-                amount: donationAmount,
-                currency: "BDT",
-                status: "PENDING",
-                paymentMethod: null,
-                valId: null,
-                bankTranId: null,
-                createdAt: now,
-                updatedAt: now,
             });
 
             const paymentData = new URLSearchParams({
@@ -130,38 +190,40 @@ export default function donationRoutes(db: any) {
             );
 
             if (response.data.status !== "SUCCESS" || !response.data.GatewayPageURL) {
-                await payments.updateOne(
-                    { tranId },
-                    { $set: { status: "INITIATION_FAILED", updatedAt: new Date() } }
-                );
+                await pendingTransactions.deleteOne({ _id: pending.insertedId });
 
                 return res.status(400).json({ message: "Payment session creation failed" });
             }
 
-            await payments.updateOne(
-                { tranId },
+            await pendingTransactions.updateOne(
+                { _id: pending.insertedId },
                 {
                     $set: {
                         gatewayUrl: response.data.GatewayPageURL,
                         sessionKey: response.data.sessionkey,
-                        updatedAt: new Date(),
                     },
                 }
             );
 
-            res.status(201).json({
+            return res.status(201).json({
                 success: true,
                 message: "Payment session created",
-                donationId: donation.insertedId,
+                donationId: pending.insertedId,
                 tranId,
                 gatewayUrl: response.data.GatewayPageURL,
             });
 
         } catch (error) {
-            console.log("Donation API Error:");
-            console.log(error);
+            if (tranId) {
+                await pendingTransactions.deleteOne({ tranId }).catch(() => {});
+            }
 
-            res.status(500).json({
+            console.error(
+                "Donation API Error:",
+                error instanceof Error ? error.message : "Unknown error"
+            );
+
+            return res.status(500).json({
                 success: false,
                 message: "Failed to process donation",
                 error: error instanceof Error ? error.message : String(error),
@@ -170,14 +232,10 @@ export default function donationRoutes(db: any) {
     });
 
     const validatePayment = async (tranId: string, valId: string) => {
-        const payment = await payments.findOne({ tranId });
+        const pending = await pendingTransactions.findOne({ tranId });
 
-        if (!payment) return null;
-        console.log("Validation Request:", {
-            val_id: valId,
-            store_id: process.env.SSLCOMMERZ_STORE_ID,
-            sslBaseUrl,
-        });
+        if (!pending) return null;
+
         const response = await axios.get(
             `${sslBaseUrl}/validator/api/validationserverAPI.php`,
             {
@@ -192,34 +250,28 @@ export default function donationRoutes(db: any) {
         );
 
         const data = response.data;
-        console.log("SSL Validation Response:", data);
-        console.log("Transaction ID:", tranId);
-        console.log("Payment Amount:", payment.amount);
 
         if (
             !["VALID", "VALIDATED"].includes(data.status) ||
             data.tran_id !== tranId ||
-            Number(data.amount) !== Number(payment.amount) ||
+            Number(data.amount) !== Number(pending.amount) ||
             String(data.currency).toUpperCase() !== "BDT"
         ) {
             return null;
         }
 
-        return { payment, data };
+        return { pending, data };
     };
 
     router.post("/payment/success", async (req: any, res: any) => {
         try {
-            console.log("Success Callback Body:", req.body);
-
             const { tran_id, val_id } = req.body;
-
-            console.log("Callback Transaction ID:", tran_id);
-            console.log("Callback Validation ID:", val_id);
 
             if (!tran_id || !val_id) {
                 return res.status(400).json({ message: "Invalid payment information" });
             }
+
+            await indexesReady;
 
             const result = await validatePayment(tran_id, val_id);
 
@@ -227,28 +279,20 @@ export default function donationRoutes(db: any) {
                 return res.status(400).json({ message: "Payment validation failed" });
             }
 
-            const { data } = result;
+            await saveSuccessfulPayment(result.pending, result.data, val_id);
 
-            const update = await payments.updateOne(
-                { tranId: tran_id, status: "PENDING" },
-                {
-                    $set: {
-                        status: "SUCCESS",
-                        paymentMethod: data.card_type,
-                        valId: val_id,
-                        bankTranId: data.bank_tran_id,
-                        updatedAt: new Date(),
-                    },
-                }
-            );
-
-            return res.redirect(303, `${process.env.CLIENT_URL}/donate/success?tranId=${encodeURIComponent(tran_id)}`
+            return res.redirect(
+                303,
+                `${process.env.CLIENT_URL}/donate/success?tranId=${encodeURIComponent(tran_id)}`
             );
 
         } catch (error) {
-            console.error("Payment success error:", error);
+            console.error(
+                "Payment success error:",
+                error instanceof Error ? error.message : "Unknown error"
+            );
 
-            res.status(500).json({ message: "Payment validation failed" });
+            return res.status(500).json({ message: "Payment validation failed" });
         }
     });
 
@@ -260,21 +304,20 @@ export default function donationRoutes(db: any) {
                 return res.status(400).json({ message: "Invalid transaction ID" });
             }
 
-            const result = await payments.updateOne(
-                { tranId: tran_id, status: "PENDING" },
-                { $set: { status, updatedAt: new Date() } }
-            );
+            // Remove temporary data. Permanent collections remain untouched.
+            const result = await pendingTransactions.deleteOne({ tranId: tran_id });
 
-            res.json({
+            return res.json({
                 success: true,
-                message: result.modifiedCount
+                message: result.deletedCount
                     ? `Payment marked as ${status.toLowerCase()}`
                     : "Payment already processed or not found",
             });
 
         } catch (error) {
             console.error("Payment status update error:", error);
-            res.status(500).json({ message: "Payment status update failed" });
+
+            return res.status(500).json({ message: "Payment status update failed" });
         }
     };
 
@@ -294,32 +337,28 @@ export default function donationRoutes(db: any) {
                 return res.status(400).json({ message: "Invalid payment information" });
             }
 
+            await indexesReady;
+
             const result = await validatePayment(tran_id, val_id);
 
             if (!result) {
                 return res.status(400).json({ message: "Payment verification failed" });
             }
 
-            const { data } = result;
+            await saveSuccessfulPayment(result.pending, result.data, val_id);
 
-            await payments.updateOne(
-                { tranId: tran_id, status: "PENDING" },
-                {
-                    $set: {
-                        status: "SUCCESS",
-                        paymentMethod: data.card_type,
-                        valId: val_id,
-                        bankTranId: data.bank_tran_id,
-                        updatedAt: new Date(),
-                    },
-                }
-            );
-
-            res.json({ success: true, message: "IPN received and payment verified" });
+            return res.json({
+                success: true,
+                message: "IPN received and payment verified",
+            });
 
         } catch (error) {
-            console.error("IPN error:", error);
-            res.status(500).json({ message: "IPN processing failed" });
+            console.error(
+                "IPN error:",
+                error instanceof Error ? error.message : "Unknown error"
+            );
+
+            return res.status(500).json({ message: "IPN processing failed" });
         }
     });
 
