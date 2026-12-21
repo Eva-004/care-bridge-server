@@ -221,6 +221,72 @@ async function run() {
       const result = await helpCategoriesCollection.find().toArray();
       res.json(result);
     });
+
+    app.patch("/helpCategories/:id", async (req: any, res: any) => {
+      const { id } = req.params;
+      const { name, description } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          message: "Invalid category ID",
+        });
+      }
+
+      const existingCategory = await helpCategoriesCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!existingCategory) {
+        return res.status(404).json({
+          message: "Category not found",
+        });
+      }
+
+      const result = await helpCategoriesCollection.updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            name,
+            description,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      res.json({
+        success: true,
+        message: "Category updated successfully",
+        result,
+      });
+    });
+
+
+    app.delete("/helpCategories/:id", async (req: any, res: any) => {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          message: "Invalid category ID",
+        });
+      }
+
+      const result = await helpCategoriesCollection.deleteOne({
+        _id: new ObjectId(id),
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).json({
+          message: "Category not found",
+        });
+      }
+
+      res.json({
+        success: true,
+        message: "Category deleted successfully",
+        result,
+      });
+    });
+
     app.get("/user", async (req: any, res: any) => {
       const result = await userCollection.find().toArray();
       res.json(result);
