@@ -21,9 +21,10 @@ const campaignRoutes = (db: Db) => {
     const router = express.Router();
     const campaignsCollection = db.collection("campaigns");
     const usersCollection = db.collection("user");
+    const categoriesCollection = db.collection("helpCategories");
 
     router.post("/campaigns", async (req: any, res: any) => {
-        const { title, description, imageUrl, date, time, location } = req.body;
+        const { title, description, imageUrl, date, time, location, categoryId } = req.body;
 
         if (!title?.trim() || !description?.trim() || !date || !location?.trim()) {
             return res.status(400).json({
@@ -38,6 +39,7 @@ const campaignRoutes = (db: Db) => {
             date,
             time,
             location: location.trim(),
+            categoryId: categoryId || "",
             createdAt: new Date(),
             updatedAt: new Date(),
         };
@@ -48,6 +50,14 @@ const campaignRoutes = (db: Db) => {
         let failed = 0;
 
         try {
+            const category = ObjectId.isValid(campaignData.categoryId)
+                ? await categoriesCollection.findOne({
+                    _id: new ObjectId(campaignData.categoryId),
+                })
+                : null;
+
+            const categoryName = category?.name || "Donation";
+
             const locationParts = campaignData.location
                 .split(",")
                 .map((part: string) => part.trim())
@@ -56,6 +66,7 @@ const campaignRoutes = (db: Db) => {
             const users = await usersCollection.find({
                 role: { $ne: "admin" },
                 email: { $type: "string", $ne: "" },
+                campaignPreferences: campaignData.categoryId,
                 $or: locationParts.map((part: string) => ({
                     location: { $regex: part, $options: "i" },
                 })),
@@ -77,7 +88,10 @@ const campaignRoutes = (db: Db) => {
                         from: `"CareBridge" <${process.env.EMAIL_USER}>`,
                         to: email,
                         subject: `New Campaign: ${campaignData.title}`,
-                        html: campaignEmail(campaignData),
+                        html: campaignEmail({
+                            ...campaignData,
+                            categoryName,
+                        }),
                     })
                 )
             );
@@ -129,7 +143,7 @@ const campaignRoutes = (db: Db) => {
             return res.status(400).json({ message: "Invalid campaign ID" });
         }
 
-        const { title, description, imageUrl, date, time, location } = req.body;
+        const { title, description, imageUrl, date, time, location, categoryId } = req.body;
 
         const updateData: any = {};
 
@@ -145,6 +159,7 @@ const campaignRoutes = (db: Db) => {
         }
 
         updateData.updatedAt = new Date();
+        if (categoryId !== undefined) updateData.categoryId = categoryId;
 
         const result = await campaignsCollection.updateOne(
             { _id: new ObjectId(id) },
